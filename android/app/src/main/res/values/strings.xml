@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">HoopVision CV</string>
+    <string name="title_activity_main">HoopVision CV</string>
+    <string name="package_name">com.hoopvision.tracker</string>
+    <string name="custom_url_scheme">com.hoopvision.tracker</string>
+</resources>

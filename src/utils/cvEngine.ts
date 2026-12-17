@@ -281,6 +281,147 @@ export function detectBasketballInMask(
   };
 }
 
+export interface BallCalibrationResult {
+  settings: HSVSettings;
+  sampledRgb: [number, number, number];
+  medianHsv: [number, number, number];
+  pixelCount: number;
+}
+
+/**
+ * Interactive click-to-calibrate HSV parameters for the basketball at (clickX, clickY).
+ * Samples a core patch to establish the seed color, grows a local region across the
+ * shaded basketball surface, and computes percentile-based HSV bounds and area limits.
+ */
+export function calibrateBallHsvAtPoint(
+  imageData: ImageData,
+  clickX: number,
+  clickY: number,
+  currentSettings: HSVSettings
+): BallCalibrationResult {
+  const { width, height, data } = imageData;
+  const cx = Math.max(0, Math.min(width - 1, Math.round(clickX)));
+  const cy = Math.max(0, Math.min(height - 1, Math.round(clickY)));
+
+  // 1. Sample a small core patch around the click to avoid single-pixel noise or seam lines
+  const patchRadius = Math.max(2, Math.round(Math.min(width, height) * 0.008));
+  const seedSamples: Array<{ h: number; s: number; v: number; r: number; g: number; b: number }> = [];
+
+  for (let y = Math.max(0, cy - patchRadius); y <= Math.min(height - 1, cy + patchRadius); y++) {
+    for (let x = Math.max(0, cx - patchRadius); x <= Math.min(width - 1, cx + patchRadius); x++) {
+      const idx = (y * width + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const [h, s, v] = rgbToHsv(r, g, b);
+      seedSamples.push({ h, s, v, r, g, b });
+    }
+  }
+
+  // Prefer non-dark pixels if available (skips black ball seams)
+  const coloredSeeds = seedSamples.filter((p) => p.v > 35 && p.s > 25);
+  const activeSeeds = coloredSeeds.length > 0 ? coloredSeeds : seedSamples;
+
+  const median = (arr: number[]) => {
+    const sorted = [...arr].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)] ?? 0;
+  };
+
+  const h0 = median(activeSeeds.map((p) => p.h));
+  const s0 = median(activeSeeds.map((p) => p.s));
+  const v0 = median(activeSeeds.map((p) => p.v));
+  const r0 = median(activeSeeds.map((p) => p.r));
+  const g0 = median(activeSeeds.map((p) => p.g));
+  const b0 = median(activeSeeds.map((p) => p.b));
+
+  // 2. Bounded region-grow across the basketball sphere to capture highlight + shadow shading
+  const maxRadius = Math.max(18, Math.round(Math.min(width, height) * 0.14));
+  const visited = new Uint8Array(width * height);
+  const queue = [cx, cy];
+  visited[cy * width + cx] = 1;
+
+  const hues: number[] = [];
+  const sats: number[] = [];
+  const vals: number[] = [];
+  let qHead = 0;
+
+  while (qHead < queue.length && hues.length < 15000) {
+    const px = queue[qHead++];
+    const py = queue[qHead++];
+    const idx = (py * width + px) * 4;
+    const [h, s, v] = rgbToHsv(data[idx], data[idx + 1], data[idx + 2]);
+
+    const hueDiff = Math.abs(h - h0);
+    const satDiff = Math.abs(s - s0);
+    const valDiff = Math.abs(v - v0);
+
+    if (hueDiff <= 14 && satDiff <= 75 && valDiff <= 85) {
+      hues.push(h);
+      sats.push(s);
+      vals.push(v);
+
+      const neighbors = [
+        [px + 1, py],
+        [px - 1, py],
+        [px, py + 1],
+        [px, py - 1],
+      ];
+      for (const [nx, ny] of neighbors) {
+        if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+          if (Math.hypot(nx - cx, ny - cy) <= maxRadius) {
+            const nIdx = ny * width + nx;
+            if (visited[nIdx] === 0) {
+              visited[nIdx] = 1;
+              queue.push(nx, ny);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback to seed patch if region-grow was tiny (e.g. clicked right on a seam)
+  const finalHues = hues.length >= 10 ? hues : activeSeeds.map((p) => p.h);
+  const finalSats = sats.length >= 10 ? sats : activeSeeds.map((p) => p.s);
+  const finalVals = vals.length >= 10 ? vals : activeSeeds.map((p) => p.v);
+
+  finalHues.sort((a, b) => a - b);
+  finalSats.sort((a, b) => a - b);
+  finalVals.sort((a, b) => a - b);
+
+  const pct = (arr: number[], p: number) =>
+    arr[Math.min(arr.length - 1, Math.max(0, Math.floor(arr.length * p)))] ?? 0;
+
+  const hMin = Math.max(0, pct(finalHues, 0.1) - 8);
+  const hMax = Math.min(180, pct(finalHues, 0.9) + 8);
+  const sMin = Math.max(20, pct(finalSats, 0.1) - 35);
+  const sMax = Math.min(255, Math.max(220, pct(finalSats, 0.9) + 35));
+  const vMin = Math.max(20, pct(finalVals, 0.1) - 45);
+  const vMax = Math.min(255, Math.max(230, pct(finalVals, 0.9) + 40));
+
+  const frameArea = width * height;
+  const estBallArea = hues.length >= 25 ? hues.length : Math.round(frameArea * 0.002);
+  const minArea = Math.max(25, Math.min(Math.round(estBallArea * 0.3), Math.round(frameArea * 0.005)));
+  const maxArea = Math.max(minArea + 600, Math.round(estBallArea * 3.5));
+
+  return {
+    settings: {
+      ...currentSettings,
+      hMin,
+      hMax: Math.max(hMin + 4, hMax),
+      sMin,
+      sMax: Math.max(sMin + 20, sMax),
+      vMin,
+      vMax: Math.max(vMin + 20, vMax),
+      minArea,
+      maxArea,
+    },
+    sampledRgb: [r0, g0, b0],
+    medianHsv: [h0, s0, v0],
+    pixelCount: hues.length,
+  };
+}
+
 /**
  * 2nd-degree Polynomial Least-Squares Regression
  * Fits y = a*x^2 + b*x + c to tracked points
@@ -447,10 +588,12 @@ export function computeTrajectoryTelemetry(
     const prev = points[i - 1];
     const curr = points[i];
 
-    if (prev.y <= rimY && curr.y >= rimY) {
-      if (curr.x >= hoopLeft - 5 && curr.x <= hoopRight + 5) {
+    if (prev.y <= rimY && curr.y >= rimY && curr.y > prev.y) {
+      const frac = (rimY - prev.y) / (curr.y - prev.y);
+      const crossX = prev.x + frac * (curr.x - prev.x);
+      if (crossX >= hoopLeft - 5 && crossX <= hoopRight + 5) {
         crossedRim = true;
-        rimEntry = curr;
+        rimEntry = { x: Math.round(crossX), y: rimY, t: curr.t };
       }
     }
 

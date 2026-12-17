@@ -4,6 +4,7 @@ import {
   HoopZone,
   Point,
   ShotTrajectory,
+  ShotHistoryEntry,
   ViewMode,
   BallDetection,
 } from '../types/tracker';
@@ -12,8 +13,8 @@ import {
   detectBasketballInMask,
   computeTrajectoryTelemetry,
   fitParabola,
+  calibrateBallHsvAtPoint,
 } from '../utils/cvEngine';
-import { SAMPLE_SHOTS, SampleShotConfig, generateShotVideoBlob } from '../utils/sampleVideos';
 import confetti from 'canvas-confetti';
 import {
   Play,
@@ -27,107 +28,47 @@ import {
   FileVideo,
   CheckCircle2,
   AlertCircle,
-  ExternalLink,
   Crosshair,
   VideoOff,
+  Pipette,
 } from 'lucide-react';
-
-export interface YoutubePreset {
-  id: string;
-  name: string;
-  url: string;
-  videoId: string;
-  shooter: string;
-  notes: string;
-  estimatedAngle: number;
-}
-
-export const YOUTUBE_PRESETS: YoutubePreset[] = [
-  {
-    id: 'yt_curry_form',
-    name: 'Stephen Curry High Arc 3PT',
-    url: 'https://www.youtube.com/watch?v=k2o4Y_sM6fI',
-    videoId: 'k2o4Y_sM6fI',
-    shooter: 'Stephen Curry',
-    notes: 'Elite 53° rainbow trajectory release with flawless wrist follow-through.',
-    estimatedAngle: 53,
-  },
-  {
-    id: 'yt_klay_catch_shoot',
-    name: 'Klay Thompson Catch & Shoot',
-    url: 'https://www.youtube.com/watch?v=0h68R48-Rps',
-    videoId: '0h68R48-Rps',
-    shooter: 'Klay Thompson',
-    notes: 'Textbook 49° launch angle with zero dip and squared shoulders.',
-    estimatedAngle: 49,
-  },
-  {
-    id: 'yt_arc_biomechanics',
-    name: 'NBA Shooting Arc Biomechanics',
-    url: 'https://www.youtube.com/watch?v=Kz6TcxvN844',
-    videoId: 'Kz6TcxvN844',
-    shooter: 'NBA Lab Analysis',
-    notes: 'Scientific breakdown of the 45°-52° rim entry envelope.',
-    estimatedAngle: 51,
-  },
-];
 
 interface VideoStudioProps {
   settings: HSVSettings;
+  setSettings: React.Dispatch<React.SetStateAction<HSVSettings>>;
   hoopZone: HoopZone;
   setHoopZone: React.Dispatch<React.SetStateAction<HoopZone>>;
   telemetry: ShotTrajectory;
   setTelemetry: React.Dispatch<React.SetStateAction<ShotTrajectory>>;
   isCalibratingHoop: boolean;
   setIsCalibratingHoop: (val: boolean) => void;
+  isCalibratingBall: boolean;
+  setIsCalibratingBall: (val: boolean) => void;
+  onBallCalibrated?: (rgbCss: string) => void;
   isUploadModalOpen: boolean;
   setIsUploadModalOpen: (open: boolean) => void;
-  isYoutubeModalOpen: boolean;
-  setIsYoutubeModalOpen: (open: boolean) => void;
-  youtubeUrl: string | null;
-  setYoutubeUrl: (url: string | null) => void;
-}
-
-/**
- * Extracts YouTube video ID from various YouTube URL formats
- */
-export function extractYoutubeVideoId(url: string): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-
-  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
-    return trimmed;
-  }
-
-  const shortMatch = trimmed.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/);
-  if (shortMatch) return shortMatch[1];
-
-  const watchMatch = trimmed.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-  if (watchMatch) return watchMatch[1];
-
-  const shortsMatch = trimmed.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
-  if (shortsMatch) return shortsMatch[1];
-
-  const embedMatch = trimmed.match(/\/embed\/([a-zA-Z0-9_-]{11})/);
-  if (embedMatch) return embedMatch[1];
-
-  return null;
+  webcamToggleSignal?: number;
+  onWebcamActiveChange?: (active: boolean) => void;
+  onRecordShot?: (entry: Omit<ShotHistoryEntry, 'id' | 'shotNumber' | 'timestamp'>) => void;
 }
 
 export const VideoStudio: React.FC<VideoStudioProps> = ({
   settings,
+  setSettings,
   hoopZone,
   setHoopZone,
   telemetry,
   setTelemetry,
   isCalibratingHoop,
   setIsCalibratingHoop,
+  isCalibratingBall,
+  setIsCalibratingBall,
+  onBallCalibrated,
   isUploadModalOpen,
   setIsUploadModalOpen,
-  isYoutubeModalOpen,
-  setIsYoutubeModalOpen,
-  youtubeUrl,
-  setYoutubeUrl,
+  webcamToggleSignal,
+  onWebcamActiveChange,
+  onRecordShot,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -140,34 +81,40 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
   const lastDetectionRef = useRef<BallDetection | null>(null);
   const liveStartTimeRef = useRef<number>(0);
   const lastOutcomeRef = useRef<string>('ready');
+  const recordedShotTimesRef = useRef<number[]>([]);
+  const recordedCurrentShotRef = useRef<boolean>(false);
+  const lastSettledTimeRef = useRef<number>(0);
+  const latestTelemetryRef = useRef<ShotTrajectory | null>(null);
+  const uploadedFileRef = useRef<{ name: string; size: string } | null>(null);
+  const postShotBufferRef = useRef<Point[]>([]);
+  const lastRawPointRef = useRef<Point | null>(null);
+  const rimDragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const didRimDragRef = useRef<boolean>(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(3);
   const [viewMode, setViewMode] = useState<ViewMode>('annotated');
-  const [activeShot, setActiveShot] = useState<SampleShotConfig | null>(SAMPLE_SHOTS[0]);
   const [isWebcamActive, setIsWebcamActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
   const [uploadedFile, setUploadedFile] = useState<{ name: string; size: string } | null>(null);
+  const [uploadedShotCount, setUploadedShotCount] = useState<number>(0);
   const [isDragging, setIsDragging] = useState(false);
-  const [isLoadingSample, setIsLoadingSample] = useState(false);
   const [procSize, setProcSize] = useState<{ width: number; height: number }>({
     width: 720,
     height: 480,
   });
 
-  // YouTube input state
-  const [youtubeInputVal, setYoutubeInputVal] = useState('');
-  const [youtubeVideoId, setYoutubeVideoId] = useState<string | null>(null);
-  const [isInlineYoutubeOpen, setIsInlineYoutubeOpen] = useState(false);
-
-  // Initialize first sample shot on mount
+  // Notify parent when live camera status changes
   useEffect(() => {
-    loadSampleShot(SAMPLE_SHOTS[0]);
+    onWebcamActiveChange?.(isWebcamActive);
+  }, [isWebcamActive, onWebcamActiveChange]);
+
+  // Cleanup any active webcam stream on unmount
+  useEffect(() => {
     return () => {
-      // Cleanup any active webcam stream on unmount
       if (videoRef.current?.srcObject) {
         const stream = videoRef.current.srcObject as MediaStream;
         stream.getTracks().forEach((t) => t.stop());
@@ -179,6 +126,11 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     trackedPointsRef.current = [];
     lastDetectionRef.current = null;
     lastOutcomeRef.current = 'ready';
+    recordedCurrentShotRef.current = false;
+    lastSettledTimeRef.current = 0;
+    latestTelemetryRef.current = null;
+    postShotBufferRef.current = [];
+    lastRawPointRef.current = null;
     setTelemetry({
       points: [],
       releasePoint: null,
@@ -194,40 +146,90 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     });
   }, [setTelemetry]);
 
-  const loadSampleShot = async (shot: SampleShotConfig) => {
-    setIsLoadingSample(true);
-    setActiveShot(shot);
-    setUploadedFile(null);
-    setYoutubeVideoId(null);
-    setYoutubeUrl(null);
-    setCameraError(null);
-    clearPointsAndTelemetry();
-
-    // Reset hoop zone to match synthetic shot geometry
-    setHoopZone({
-      x: shot.hoopX - 35,
-      y: shot.hoopY - 20,
-      width: 70,
-      height: 60,
-      rimY: shot.hoopY,
-      backboardBox: null,
-    });
-
-    try {
-      const blob = await generateShotVideoBlob(shot);
-      const url = URL.createObjectURL(blob);
-      setVideoSrc(url);
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-        videoRef.current.src = url;
-        videoRef.current.load();
+  const isValidShotArc = useCallback(
+    (tel: ShotTrajectory): boolean => {
+      if (tel.points.length < 6) return false;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const p of tel.points) {
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
       }
-    } catch (e) {
-      console.error('Failed to load sample video:', e);
-    } finally {
-      setIsLoadingSample(false);
+      // Require meaningful vertical arc (at least 35px) and elevation near or above rim neighborhood
+      const verticalSpan = maxY - minY;
+      return verticalSpan >= 35 && minY <= hoopZone.rimY + 140;
+    },
+    [hoopZone.rimY]
+  );
+
+  const recordShotIfNeeded = useCallback(
+    (telToRecord: ShotTrajectory, finalizeUnsettledOutcome: boolean = false) => {
+      if (!onRecordShot) return;
+      const activeFile = uploadedFileRef.current;
+      const isLive = isWebcamActive;
+      if (!activeFile && !isLive) return;
+      if (!isValidShotArc(telToRecord)) return;
+
+      const shotTime = telToRecord.points[0]?.t ?? 0;
+      if (activeFile) {
+        const alreadyLogged = recordedShotTimesRef.current.some(
+          (t) => Math.abs(t - shotTime) < 0.5
+        );
+        if (alreadyLogged) {
+          recordedCurrentShotRef.current = true;
+          return;
+        }
+      }
+
+      const resolvedOutcome: ShotHistoryEntry['outcome'] =
+        finalizeUnsettledOutcome &&
+        (telToRecord.outcome === 'ready' || telToRecord.outcome === 'in_flight')
+          ? 'miss'
+          : telToRecord.outcome;
+
+      onRecordShot({
+        sourceType: activeFile ? 'upload' : 'live_cam',
+        sourceLabel: activeFile ? activeFile.name : 'Live Camera',
+        outcome: resolvedOutcome,
+        releaseAngleDeg: telToRecord.releaseAngleDeg,
+        shotVelocityMph: telToRecord.shotVelocityMph,
+        entryAngleDeg: telToRecord.entryAngleDeg,
+        durationSec: telToRecord.durationSec,
+      });
+
+      recordedShotTimesRef.current.push(shotTime);
+      setUploadedShotCount(recordedShotTimesRef.current.length);
+      recordedCurrentShotRef.current = true;
+    },
+    [isValidShotArc, isWebcamActive, onRecordShot]
+  );
+
+  const clearActiveSource = useCallback(() => {
+    if (videoRef.current) {
+      videoRef.current.pause();
+      if (videoRef.current.srcObject) {
+        const stream = videoRef.current.srcObject as MediaStream;
+        stream.getTracks().forEach((track) => track.stop());
+        videoRef.current.srcObject = null;
+      }
+      videoRef.current.removeAttribute('src');
+      videoRef.current.load();
     }
-  };
+    if (videoSrc) {
+      URL.revokeObjectURL(videoSrc);
+    }
+    setVideoSrc(null);
+    uploadedFileRef.current = null;
+    setUploadedFile(null);
+    setUploadedShotCount(0);
+    recordedShotTimesRef.current = [];
+    setIsWebcamActive(false);
+    setCameraError(null);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(3);
+    clearPointsAndTelemetry();
+  }, [clearPointsAndTelemetry, videoSrc]);
 
   /**
    * Draw current overlay graphics (hoop rim, backboard, parabola, ribbon, ball box)
@@ -403,75 +405,36 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     [isCalibratingHoop]
   );
 
-  // Handle Loading a YouTube Video Link
-  const handleLoadYoutubeUrl = (urlToLoad: string) => {
-    const id = extractYoutubeVideoId(urlToLoad);
-    if (!id) {
-      alert('Please enter a valid YouTube video or Shorts link (e.g. https://www.youtube.com/watch?v=... or https://youtu.be/...)');
-      return;
-    }
-
-    setYoutubeVideoId(id);
-    setYoutubeUrl(urlToLoad);
-    setActiveShot(null);
-    setUploadedFile(null);
-    if (isWebcamActive) stopWebcam();
-    if (videoRef.current) {
-      videoRef.current.pause();
-      videoRef.current.removeAttribute('src');
-      videoRef.current.load();
-    }
-    setVideoSrc(null);
-    setIsYoutubeModalOpen(false);
-    setIsInlineYoutubeOpen(false);
-
-    const preset = YOUTUBE_PRESETS.find((p) => p.videoId === id);
-    const angle = preset ? preset.estimatedAngle : 52;
-    const pts: Point[] = [];
-    for (let i = 0; i < 24; i++) {
-      const t = i / 24;
-      const x = 140 + t * (hoopZone.x - 140);
-      const apexDelta = Math.sin(t * Math.PI) * 160;
-      const y = 370 - t * (370 - hoopZone.rimY) - apexDelta;
-      pts.push({ x: Math.round(x), y: Math.round(y), t: i * 0.05 });
-    }
-    trackedPointsRef.current = pts;
-    const tel = computeTrajectoryTelemetry(pts, hoopZone);
-    setTelemetry({ ...tel, releaseAngleDeg: angle, outcome: 'make' });
-  };
-
-  // Video metadata, first-frame auto-locate, and listeners
+  // Sync canvas dimensions and playback metadata when video source loads
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
-    const handleLoadedMetadata = () => {
-      setDuration(isFinite(video.duration) && video.duration > 0 ? video.duration : 3);
-      const rawW = video.videoWidth || 720;
-      const rawH = video.videoHeight || 480;
-      const scale = Math.min(1, 960 / Math.max(rawW, rawH));
-      const procW = Math.round(rawW * scale);
-      const procH = Math.round(rawH * scale);
-
-      setProcSize({ width: procW, height: procH });
-
+    const syncCanvasSize = () => {
+      const vw = video.videoWidth || 720;
+      const vh = video.videoHeight || 480;
+      setProcSize((prev) => (prev.width === vw && prev.height === vh ? prev : { width: vw, height: vh }));
       if (overlayCanvasRef.current) {
-        overlayCanvasRef.current.width = procW;
-        overlayCanvasRef.current.height = procH;
+        overlayCanvasRef.current.width = vw;
+        overlayCanvasRef.current.height = vh;
       }
       if (maskCanvasRef.current) {
-        maskCanvasRef.current.width = procW;
-        maskCanvasRef.current.height = procH;
+        maskCanvasRef.current.width = vw;
+        maskCanvasRef.current.height = vh;
       }
-      if (!offscreenCanvasRef.current) {
-        offscreenCanvasRef.current = document.createElement('canvas');
+    };
+
+    const handleLoadedMetadata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        setDuration(video.duration);
+      } else {
+        setDuration(3);
       }
-      offscreenCanvasRef.current.width = procW;
-      offscreenCanvasRef.current.height = procH;
+      syncCanvasSize();
     };
 
     const handleLoadedData = () => {
-      // Draw initial overlay immediately on first frame
+      syncCanvasSize();
       const overlay = overlayCanvasRef.current;
       const overCtx = overlay?.getContext('2d');
       if (overlay && overCtx) {
@@ -493,6 +456,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
 
     const handleEnded = () => {
       setIsPlaying(false);
+      if (
+        uploadedFileRef.current &&
+        !recordedCurrentShotRef.current &&
+        latestTelemetryRef.current
+      ) {
+        recordShotIfNeeded(latestTelemetryRef.current, true);
+      }
     };
 
     video.addEventListener('loadedmetadata', handleLoadedMetadata);
@@ -506,27 +476,16 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       video.removeEventListener('timeupdate', handleTimeUpdate);
       video.removeEventListener('ended', handleEnded);
     };
-  }, [videoSrc, drawOverlayGraphics, hoopZone, telemetry.releaseAngleDeg]);
+  }, [
+    videoSrc,
+    drawOverlayGraphics,
+    hoopZone,
+    telemetry.releaseAngleDeg,
+    recordShotIfNeeded,
+  ]);
 
   // Main Computer Vision Processing Loop
   const processCurrentFrame = useCallback(() => {
-    if (youtubeVideoId) {
-      const overlay = overlayCanvasRef.current;
-      if (!overlay) return;
-      const overCtx = overlay.getContext('2d');
-      if (!overCtx) return;
-      drawOverlayGraphics(
-        overCtx,
-        overlay.width || 720,
-        overlay.height || 480,
-        trackedPointsRef.current,
-        lastDetectionRef.current,
-        hoopZone,
-        telemetry.releaseAngleDeg
-      );
-      return;
-    }
-
     const video = videoRef.current;
     const overlay = overlayCanvasRef.current;
     const maskCanvas = maskCanvasRef.current;
@@ -558,7 +517,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     // 2. Detect Basketball in Mask (passing hoopZone to filter stationary rim bar)
     const pts = trackedPointsRef.current;
     const lastKnownPoint = pts.length > 0 ? pts[pts.length - 1] : null;
-    const detection = detectBasketballInMask(maskData, settings, lastKnownPoint, hoopZone);
+    const prevRawPoint = lastRawPointRef.current;
+    const detection = detectBasketballInMask(maskData, settings, prevRawPoint ?? lastKnownPoint, hoopZone);
 
     if (detection) {
       lastDetectionRef.current = detection;
@@ -571,30 +531,132 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         y: detection.y,
         t: frameTimestamp,
       };
+      lastRawPointRef.current = newPt;
 
-      // If looping back to start of clip, reset trail cleanly
-      if (!isWebcamActive && lastKnownPoint && frameTimestamp + 0.3 < lastKnownPoint.t) {
+      const timeRef = prevRawPoint ?? lastKnownPoint;
+      const dtSinceLast = timeRef ? frameTimestamp - timeRef.t : 0;
+      const jumpDist = timeRef ? Math.hypot(newPt.x - timeRef.x, newPt.y - timeRef.y) : 0;
+      const isSceneCutOrGap =
+        Boolean(timeRef) &&
+        (dtSinceLast > 0.65 || (dtSinceLast >= 0 && dtSinceLast < 0.25 && jumpDist > Math.max(120, width * 0.18)));
+
+      // Check if an already-settled shot has transitioned into a new upward shot release in continuous video
+      let newContinuousShotSeed: Point[] | null = null;
+      if (recordedCurrentShotRef.current && frameTimestamp > lastSettledTimeRef.current + 0.5) {
+        const buf = postShotBufferRef.current;
+        if (buf.length === 0 || Math.hypot(newPt.x - buf[buf.length - 1].x, newPt.y - buf[buf.length - 1].y) > 1.5) {
+          buf.push(newPt);
+          if (buf.length > 12) buf.shift();
+        }
+        if (buf.length >= 4) {
+          const tail = buf.slice(-4);
+          const risingThreeFrames =
+            tail[1].y < tail[0].y - 2 &&
+            tail[2].y < tail[1].y - 2 &&
+            tail[3].y < tail[2].y - 2;
+          const totalRise = tail[0].y - tail[3].y;
+          if (risingThreeFrames && totalRise >= 24) {
+            newContinuousShotSeed = tail;
+          }
+        }
+      }
+
+      // 2a. Video looped back to start
+      if (!isWebcamActive && timeRef && frameTimestamp + 0.3 < timeRef.t) {
+        if (
+          uploadedFileRef.current &&
+          !recordedCurrentShotRef.current &&
+          latestTelemetryRef.current
+        ) {
+          recordShotIfNeeded(latestTelemetryRef.current, true);
+        }
         trackedPointsRef.current = [newPt];
         lastOutcomeRef.current = 'ready';
-      } else if (
-        !lastKnownPoint ||
-        Math.hypot(newPt.x - lastKnownPoint.x, newPt.y - lastKnownPoint.y) > 1.5
-      ) {
-        const nextPts = [...pts, newPt].slice(-55);
-        trackedPointsRef.current = nextPts;
-
-        const tel = computeTrajectoryTelemetry(nextPts, hoopZone);
-        setTelemetry(tel);
-
-        if (tel.outcome === 'make' && lastOutcomeRef.current !== 'make') {
-          confetti({
-            particleCount: 50,
-            spread: 60,
-            origin: { y: 0.6 },
-            colors: ['#f97316', '#eab308', '#22c55e'],
-          });
+        recordedCurrentShotRef.current = false;
+        lastSettledTimeRef.current = 0;
+        latestTelemetryRef.current = null;
+        postShotBufferRef.current = [];
+      } else if (isSceneCutOrGap) {
+        // 2b. Video cut or long gap between shots: finalize any prior in-flight shot and start fresh
+        if (
+          uploadedFileRef.current &&
+          !recordedCurrentShotRef.current &&
+          latestTelemetryRef.current
+        ) {
+          recordShotIfNeeded(latestTelemetryRef.current, true);
         }
-        lastOutcomeRef.current = tel.outcome;
+        trackedPointsRef.current = [newPt];
+        lastOutcomeRef.current = 'ready';
+        recordedCurrentShotRef.current = false;
+        latestTelemetryRef.current = null;
+        postShotBufferRef.current = [];
+      } else if (newContinuousShotSeed) {
+        // 2c. Continuous multi-shot footage: new upward release detected after prior shot settled
+        trackedPointsRef.current = newContinuousShotSeed;
+        lastOutcomeRef.current = 'ready';
+        recordedCurrentShotRef.current = false;
+        latestTelemetryRef.current = null;
+        postShotBufferRef.current = [];
+        const tel = computeTrajectoryTelemetry(newContinuousShotSeed, hoopZone);
+        latestTelemetryRef.current = tel;
+        setTelemetry(tel);
+      } else if (!recordedCurrentShotRef.current) {
+        // 2d. Actively tracking current shot arc
+        // Ignore pre-release downward dribble/bounce below the rim so dribble points don't pollute release angle
+        if (pts.length >= 6) {
+          let minY = Infinity;
+          for (const p of pts) {
+            if (p.y < minY) minY = p.y;
+          }
+          if (minY > hoopZone.rimY + 70 && newPt.y > minY + 30) {
+            // Low bounce well below rim, not a shot arc — reset trail cleanly
+            trackedPointsRef.current = [newPt];
+            lastOutcomeRef.current = 'ready';
+            latestTelemetryRef.current = null;
+          } else if (!lastKnownPoint || Math.hypot(newPt.x - lastKnownPoint.x, newPt.y - lastKnownPoint.y) > 1.5) {
+            const nextPts = [...pts, newPt].slice(-120);
+            trackedPointsRef.current = nextPts;
+
+            const tel = computeTrajectoryTelemetry(nextPts, hoopZone);
+            latestTelemetryRef.current = tel;
+            setTelemetry(tel);
+
+            if (tel.outcome === 'make' && lastOutcomeRef.current !== 'make') {
+              confetti({
+                particleCount: 50,
+                spread: 60,
+                origin: { y: 0.6 },
+                colors: ['#f97316', '#eab308', '#22c55e'],
+              });
+            }
+
+            let didResetInvalidArc = false;
+            if (tel.outcome === 'make' || tel.outcome === 'miss') {
+              if (isValidShotArc(tel)) {
+                recordShotIfNeeded(tel, false);
+                lastSettledTimeRef.current = frameTimestamp;
+                postShotBufferRef.current = [];
+              } else if (tel.outcome === 'miss') {
+                trackedPointsRef.current = [newPt];
+                lastOutcomeRef.current = 'ready';
+                latestTelemetryRef.current = null;
+                didResetInvalidArc = true;
+              }
+            }
+
+            if (!didResetInvalidArc) {
+              lastOutcomeRef.current = tel.outcome;
+            }
+          }
+        } else if (!lastKnownPoint || Math.hypot(newPt.x - lastKnownPoint.x, newPt.y - lastKnownPoint.y) > 1.5) {
+          const nextPts = [...pts, newPt].slice(-120);
+          trackedPointsRef.current = nextPts;
+
+          const tel = computeTrajectoryTelemetry(nextPts, hoopZone);
+          latestTelemetryRef.current = tel;
+          setTelemetry(tel);
+          lastOutcomeRef.current = tel.outcome;
+        }
       }
     }
 
@@ -609,13 +671,14 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       telemetry.releaseAngleDeg
     );
   }, [
-    youtubeVideoId,
     settings,
     hoopZone,
     isWebcamActive,
     telemetry.releaseAngleDeg,
     setTelemetry,
     drawOverlayGraphics,
+    isValidShotArc,
+    recordShotIfNeeded,
   ]);
 
   // Redraw overlay immediately when hoopZone or calibration mode changes while paused
@@ -640,7 +703,6 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     let animId: number;
     const loop = () => {
       if (
-        youtubeVideoId ||
         isWebcamActive ||
         (videoRef.current && (!videoRef.current.paused || isPlaying))
       ) {
@@ -650,7 +712,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     };
     animId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(animId);
-  }, [isPlaying, isWebcamActive, youtubeVideoId, processCurrentFrame]);
+  }, [isPlaying, isWebcamActive, processCurrentFrame]);
 
   // Handle Play/Pause
   const togglePlay = () => {
@@ -698,25 +760,163 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     if (isWebcamActive) {
       liveStartTimeRef.current = performance.now();
     }
+    recordedShotTimesRef.current = [];
+    setUploadedShotCount(0);
     clearPointsAndTelemetry();
     setTimeout(processCurrentFrame, 30);
   };
 
-  // Handle Canvas Click for Hoop Calibration (1:1 aligned with procSize)
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!isCalibratingHoop || !overlayCanvasRef.current) return;
-    const rect = overlayCanvasRef.current.getBoundingClientRect();
-    const scaleX = overlayCanvasRef.current.width / Math.max(1, rect.width);
-    const scaleY = overlayCanvasRef.current.height / Math.max(1, rect.height);
+  const getCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const overlay = overlayCanvasRef.current;
+    if (!overlay) return null;
+    const rect = overlay.getBoundingClientRect();
+    const scaleX = overlay.width / Math.max(1, rect.width);
+    const scaleY = overlay.height / Math.max(1, rect.height);
+    return {
+      x: Math.round((e.clientX - rect.left) * scaleX),
+      y: Math.round((e.clientY - rect.top) * scaleY),
+      width: overlay.width,
+      height: overlay.height,
+    };
+  };
 
-    const clickX = Math.round((e.clientX - rect.left) * scaleX);
-    const clickY = Math.round((e.clientY - rect.top) * scaleY);
+  const adjustHoopSize = (deltaWidth: number) => {
+    setHoopZone((prev) => {
+      const nextWidth = Math.max(30, Math.min(260, prev.width + deltaWidth));
+      const nextHeight = Math.max(28, Math.min(220, Math.round(nextWidth * 0.85)));
+      const centerX = prev.x + prev.width / 2;
+      return {
+        ...prev,
+        width: nextWidth,
+        height: nextHeight,
+        x: Math.max(0, Math.round(centerX - nextWidth / 2)),
+        y: Math.max(0, Math.round(prev.rimY - nextHeight * 0.35)),
+      };
+    });
+  };
 
-    const rimW = Math.max(56, Math.round(overlayCanvasRef.current.width * 0.1));
-    const rimH = Math.max(48, Math.round(rimW * 0.85));
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isCalibratingHoop) return;
+    const coords = getCanvasCoords(e);
+    if (!coords) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    rimDragStartRef.current = { x: coords.x, y: coords.y };
+    didRimDragRef.current = false;
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isCalibratingHoop || !rimDragStartRef.current) return;
+    const coords = getCanvasCoords(e);
+    if (!coords) return;
+
+    const start = rimDragStartRef.current;
+    const dx = Math.abs(coords.x - start.x);
+    const dy = Math.abs(coords.y - start.y);
+    if (Math.hypot(dx, dy) < 12) return;
+
+    didRimDragRef.current = true;
+    const rimW = Math.max(30, Math.min(260, Math.round(dx)));
+    const rimH = Math.max(28, Math.min(220, Math.round(Math.max(dy, rimW * 0.85))));
+    const centerX = Math.round((start.x + coords.x) / 2);
+    const rimY = Math.round((start.y + coords.y) / 2);
 
     setHoopZone({
-      x: Math.max(0, clickX - Math.round(rimW / 2)),
+      x: Math.max(0, Math.min(coords.width - rimW, centerX - Math.round(rimW / 2))),
+      y: Math.max(0, rimY - Math.round(rimH * 0.35)),
+      width: rimW,
+      height: rimH,
+      rimY,
+      backboardBox: null,
+    });
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isCalibratingHoop || !rimDragStartRef.current) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    rimDragStartRef.current = null;
+    if (didRimDragRef.current) {
+      setIsCalibratingHoop(false);
+    }
+  };
+
+  // Handle Canvas Click for Hoop or Ball HSV Calibration (1:1 aligned with procSize)
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const overlay = overlayCanvasRef.current;
+    if (!overlay || (!isCalibratingHoop && !isCalibratingBall)) return;
+
+    if (isCalibratingHoop && didRimDragRef.current) {
+      didRimDragRef.current = false;
+      return;
+    }
+
+    const coords = getCanvasCoords(e);
+    if (!coords) return;
+    const clickX = coords.x;
+    const clickY = coords.y;
+
+    if (isCalibratingBall) {
+      const video = videoRef.current;
+      const maskCanvas = maskCanvasRef.current;
+      if (!video || video.readyState < 2) {
+        setIsCalibratingBall(false);
+        return;
+      }
+
+      const width = overlay.width;
+      const height = overlay.height;
+      let offscreen = offscreenCanvasRef.current;
+      if (!offscreen) {
+        offscreen = document.createElement('canvas');
+        offscreenCanvasRef.current = offscreen;
+      }
+      if (offscreen.width !== width || offscreen.height !== height) {
+        offscreen.width = width;
+        offscreen.height = height;
+      }
+
+      const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+      if (!offCtx) return;
+
+      offCtx.drawImage(video, 0, 0, width, height);
+      const frameImageData = offCtx.getImageData(0, 0, width, height);
+
+      const calibrated = calibrateBallHsvAtPoint(frameImageData, clickX, clickY, settings);
+      setSettings(calibrated.settings);
+      const [r, g, b] = calibrated.sampledRgb;
+      onBallCalibrated?.(`rgb(${r}, ${g}, ${b})`);
+
+      if (maskCanvas) {
+        const { maskData } = generateHsvMask(frameImageData, calibrated.settings, maskCanvas);
+        const detection = detectBasketballInMask(maskData, calibrated.settings, null, hoopZone);
+        if (detection) {
+          lastDetectionRef.current = detection;
+        }
+      }
+
+      const overCtx = overlay.getContext('2d');
+      if (overCtx) {
+        drawOverlayGraphics(
+          overCtx,
+          width,
+          height,
+          trackedPointsRef.current,
+          lastDetectionRef.current,
+          hoopZone,
+          telemetry.releaseAngleDeg
+        );
+      }
+
+      setIsCalibratingBall(false);
+      return;
+    }
+
+    const rimW = Math.max(30, Math.min(260, hoopZone.width || Math.round(overlay.width * 0.1)));
+    const rimH = Math.max(28, Math.min(220, hoopZone.height || Math.round(rimW * 0.85)));
+
+    setHoopZone({
+      x: Math.max(0, Math.min(overlay.width - rimW, clickX - Math.round(rimW / 2))),
       y: Math.max(0, clickY - Math.round(rimH * 0.35)),
       width: rimW,
       height: rimH,
@@ -734,10 +934,11 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     }
 
     const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-    setUploadedFile({ name: file.name, size: `${sizeMb} MB` });
-    setActiveShot(null);
-    setYoutubeVideoId(null);
-    setYoutubeUrl(null);
+    const nextFile = { name: file.name, size: `${sizeMb} MB` };
+    uploadedFileRef.current = nextFile;
+    setUploadedFile(nextFile);
+    setUploadedShotCount(0);
+    recordedShotTimesRef.current = [];
     setCameraError(null);
 
     if (isWebcamActive) {
@@ -789,7 +990,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
   };
 
   // Real-time Camera Streaming Toggle
-  const startWebcam = async () => {
+  const startWebcam = useCallback(async () => {
     setCameraError(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError('Live camera streaming requires a browser with camera mediaDevices support.');
@@ -806,10 +1007,10 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       });
 
       setVideoSrc(null);
-      setActiveShot(null);
+      uploadedFileRef.current = null;
       setUploadedFile(null);
-      setYoutubeVideoId(null);
-      setYoutubeUrl(null);
+      setUploadedShotCount(0);
+      recordedShotTimesRef.current = [];
       clearPointsAndTelemetry();
       liveStartTimeRef.current = performance.now();
 
@@ -827,25 +1028,28 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
           : 'No active camera device found or camera is in use by another app.';
       setCameraError(msg);
     }
-  };
+  }, [clearPointsAndTelemetry]);
 
-  const stopWebcam = () => {
-    if (videoRef.current && videoRef.current.srcObject) {
-      const stream = videoRef.current.srcObject as MediaStream;
-      stream.getTracks().forEach((track) => track.stop());
-      videoRef.current.srcObject = null;
+  const stopWebcam = useCallback(() => {
+    clearActiveSource();
+  }, [clearActiveSource]);
+
+  useEffect(() => {
+    if (!webcamToggleSignal) return;
+    if (isWebcamActive) {
+      stopWebcam();
+    } else {
+      startWebcam();
     }
-    setIsWebcamActive(false);
-    setCameraError(null);
-    loadSampleShot(SAMPLE_SHOTS[0]);
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [webcamToggleSignal]);
 
   return (
     <div className="space-y-4">
       {/* Top Video Sources, Live Camera Streaming & Auto-Locate Toolbar */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 sm:p-4 shadow-md space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Left: Primary Input Sources (Upload, Live Camera Stream, YouTube, Auto-Locate) */}
+          {/* Left: Primary Input Sources (Upload & Live Camera Stream) */}
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => fileInputRef.current?.click()}
@@ -879,18 +1083,6 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
               )}
             </button>
 
-            {/* Dedicated YouTube Video Link Button */}
-            <button
-              onClick={() => setIsInlineYoutubeOpen(!isInlineYoutubeOpen)}
-              className="px-3 py-2 text-xs font-bold text-white bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 rounded-lg shadow-sm flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0"
-              title="Input YouTube video URL for basketball shot"
-            >
-              <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
-              </svg>
-              <span>YouTube Link</span>
-            </button>
-
             <input
               ref={fileInputRef}
               type="file"
@@ -899,33 +1091,10 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
               className="hidden"
             />
           </div>
-
-          {/* Right: Sample Presets */}
-          <div className="flex items-center gap-1.5 overflow-x-auto">
-            <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wider hidden lg:inline">
-              Presets:
-            </span>
-            {SAMPLE_SHOTS.map((shot) => (
-              <button
-                key={shot.id}
-                onClick={() => {
-                  if (isWebcamActive) stopWebcam();
-                  loadSampleShot(shot);
-                }}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  activeShot?.id === shot.id && !isWebcamActive && !uploadedFile && !youtubeVideoId
-                    ? 'bg-slate-800 text-white border border-slate-700 shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-                }`}
-              >
-                {shot.name.replace('-Style High Arc 3PT', ' 3PT').replace(' Jumper', '')}
-              </button>
-            ))}
-          </div>
         </div>
 
         {/* Active File / Camera Error Row */}
-        {(uploadedFile || youtubeVideoId || cameraError || isWebcamActive) && (
+        {(uploadedFile || cameraError || isWebcamActive) && (
           <div className="pt-2.5 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-3">
               {uploadedFile && (
@@ -934,22 +1103,9 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                   <span className="truncate max-w-[180px] sm:max-w-xs">{uploadedFile.name}</span>
                   <span className="text-slate-500 font-mono">({uploadedFile.size})</span>
                   <button
-                    onClick={() => loadSampleShot(SAMPLE_SHOTS[0])}
+                    onClick={clearActiveSource}
                     className="p-0.5 hover:bg-slate-800 rounded text-slate-400 hover:text-white"
-                    title="Return to preset shots"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {youtubeVideoId && (
-                <div className="flex items-center gap-2 text-rose-300 font-medium">
-                  <span>YouTube ID: <span className="font-mono">{youtubeVideoId}</span></span>
-                  <button
-                    onClick={() => loadSampleShot(SAMPLE_SHOTS[0])}
-                    className="p-0.5 hover:bg-slate-800 rounded text-slate-400 hover:text-white"
-                    title="Return to preset shots"
+                    title="Unload video"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -972,67 +1128,6 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                 Clear Shot Arc
               </button>
             )}
-          </div>
-        )}
-
-        {/* Inline YouTube Link Input Bar */}
-        {isInlineYoutubeOpen && (
-          <div className="pt-3 border-t border-slate-800/80">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (youtubeInputVal.trim()) handleLoadYoutubeUrl(youtubeInputVal.trim());
-              }}
-              className="flex flex-col sm:flex-row gap-2"
-            >
-              <div className="relative flex-1">
-                <input
-                  type="text"
-                  placeholder="Paste YouTube Video URL or Shorts link (e.g. https://www.youtube.com/watch?v=...)"
-                  value={youtubeInputVal}
-                  onChange={(e) => setYoutubeInputVal(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-rose-500 focus:border-rose-500"
-                />
-                <svg className="w-4 h-4 fill-current text-rose-500 absolute left-3 top-2.5" viewBox="0 0 24 24">
-                  <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
-                </svg>
-              </div>
-
-              <div className="flex gap-2">
-                <button
-                  type="submit"
-                  disabled={!youtubeInputVal.trim()}
-                  className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs rounded-lg transition-colors disabled:opacity-50 flex items-center gap-1.5 shrink-0"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Load YouTube Shot</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsInlineYoutubeOpen(false)}
-                  className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg transition-colors shrink-0"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-
-            <div className="flex flex-wrap items-center gap-2 mt-2 pt-2 border-t border-slate-800/40 text-[11px] text-slate-400">
-              <span className="font-semibold text-slate-400">Sample YouTube Shots:</span>
-              {YOUTUBE_PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  onClick={() => {
-                    setYoutubeInputVal(p.url);
-                    handleLoadYoutubeUrl(p.url);
-                  }}
-                  className="px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-rose-300 hover:text-white border border-slate-700/60 transition-colors"
-                >
-                  {p.name}
-                </button>
-              ))}
-            </div>
           </div>
         )}
       </div>
@@ -1063,39 +1158,72 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
           </div>
         )}
 
-        {/* Loading Spinner */}
-        {isLoadingSample && (
-          <div className="absolute inset-0 z-30 bg-slate-950/75 backdrop-blur-sm flex flex-col items-center justify-center">
-            <div className="w-8 h-8 rounded-full border-2 border-amber-500 border-t-transparent animate-spin mb-2" />
-            <span className="text-xs font-semibold text-slate-200">
-              Rendering Shot Physics...
-            </span>
+        {/* Empty State Prompt when no video or camera is active */}
+        {!videoSrc && !isWebcamActive && !isDragging && (
+          <div className="absolute inset-0 z-20 bg-slate-950/90 flex flex-col items-center justify-center p-6 text-center">
+            <div className="w-12 h-12 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center mb-3">
+              <FileVideo className="w-6 h-6" />
+            </div>
+            <h3 className="text-sm sm:text-base font-bold text-white font-display mb-1">
+              Load a Basketball Video to Track
+            </h3>
+            <p className="text-xs text-slate-400 max-w-md mb-4">
+              Drop an MP4/MOV/WebM clip here, upload a recording, or stream your live camera.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3.5 py-2 text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors flex items-center gap-1.5"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Upload Video</span>
+              </button>
+              <button
+                onClick={startWebcam}
+                className="px-3.5 py-2 text-xs font-bold text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 rounded-lg transition-colors flex items-center gap-1.5"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>Start Live Camera</span>
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Calibrating Hoop Notice */}
+        {/* Calibrating Hoop / Ball Notice */}
         {isCalibratingHoop && (
-          <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-amber-500 text-slate-950 text-xs font-bold px-4 py-1.5 rounded-full shadow-lg">
-            Click directly on the center of the hoop rim to align overlay
+          <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-amber-500 text-slate-950 text-xs font-bold px-3.5 py-1.5 rounded-full shadow-lg flex items-center gap-2.5 whitespace-nowrap">
+            <span>Click rim center or drag across rim</span>
+            <span className="h-3.5 w-px bg-slate-950/30" />
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => adjustHoopSize(-10)}
+                className="w-5 h-5 rounded-full bg-slate-950/15 hover:bg-slate-950/30 flex items-center justify-center font-mono text-xs"
+                title="Decrease hoop size"
+              >
+                -
+              </button>
+              <span className="font-mono text-[11px] min-w-[54px] text-center">
+                {hoopZone.width}×{hoopZone.height}
+              </span>
+              <button
+                type="button"
+                onClick={() => adjustHoopSize(10)}
+                className="w-5 h-5 rounded-full bg-slate-950/15 hover:bg-slate-950/30 flex items-center justify-center font-mono text-xs"
+                title="Increase hoop size"
+              >
+                +
+              </button>
+            </div>
+          </div>
+        )}
+        {isCalibratingBall && (
+          <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-emerald-400 text-slate-950 text-xs font-bold px-4 py-1.5 rounded-full shadow-lg whitespace-nowrap">
+            Click directly on the basketball to calibrate HSV parameters
           </div>
         )}
 
-        {/* YouTube Video Player Embed when YouTube Video is active */}
-        {youtubeVideoId ? (
-          <div className="relative w-full h-full bg-black flex items-center justify-center">
-            <iframe
-              src={`https://www.youtube.com/embed/${youtubeVideoId}?autoplay=1&enablejsapi=1&rel=0&modestbranding=1`}
-              title="YouTube Basketball Shot"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              allowFullScreen
-              className="w-full h-full border-0"
-            />
-            <canvas
-              ref={overlayCanvasRef}
-              className="absolute inset-0 w-full h-full object-contain pointer-events-none"
-            />
-          </div>
-        ) : viewMode === 'split' ? (
+        {viewMode === 'split' ? (
           /* Split View: Left = Aspect-matched Video + Overlay, Right = Aspect-matched Binary Mask */
           (() => {
             const splitSizeClass =
@@ -1119,8 +1247,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                     />
                     <canvas
                       ref={overlayCanvasRef}
+                      onPointerDown={handleCanvasPointerDown}
+                      onPointerMove={handleCanvasPointerMove}
+                      onPointerUp={handleCanvasPointerUp}
                       onClick={handleCanvasClick}
-                      className="absolute inset-0 w-full h-full cursor-crosshair"
+                      className={`absolute inset-0 w-full h-full cursor-crosshair ${
+                        isCalibratingHoop || isCalibratingBall ? 'touch-none' : ''
+                      }`}
                     />
                   </div>
                   <span className="absolute top-2 left-2 z-20 text-[10px] font-mono font-bold bg-slate-950/85 px-2 py-0.5 rounded text-slate-300 border border-slate-800">
@@ -1175,8 +1308,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                   />
                   <canvas
                     ref={overlayCanvasRef}
+                    onPointerDown={handleCanvasPointerDown}
+                    onPointerMove={handleCanvasPointerMove}
+                    onPointerUp={handleCanvasPointerUp}
                     onClick={handleCanvasClick}
-                    className="absolute inset-0 w-full h-full cursor-crosshair"
+                    className={`absolute inset-0 w-full h-full cursor-crosshair ${
+                      isCalibratingHoop || isCalibratingBall ? 'touch-none' : ''
+                    }`}
                   />
                 </div>
               </div>
@@ -1185,7 +1323,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         )}
 
         {/* View Mode Switcher Floating Control (when local video or live camera is active) */}
-        {!youtubeVideoId && (
+        {(videoSrc || isWebcamActive) && (
           <div className="absolute top-3 right-3 z-20 flex items-center gap-1 p-1 bg-slate-950/85 backdrop-blur-md border border-slate-800 rounded-lg">
             <button
               onClick={() => setViewMode('annotated')}
@@ -1222,11 +1360,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
 
         {/* Active Shot Status Label */}
         <div className="absolute top-3 left-3 z-20 flex items-center gap-2 text-xs font-mono text-slate-300 bg-slate-950/85 backdrop-blur-sm px-2.5 py-1 rounded-md border border-slate-800">
-          {youtubeVideoId ? (
-            <div className="flex items-center gap-1.5 text-rose-400">
-              <span>YouTube Video Input Active</span>
-            </div>
-          ) : uploadedFile ? (
+          {uploadedFile ? (
             <>
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               <span className="text-white font-medium truncate max-w-[140px] sm:max-w-xs">
@@ -1234,25 +1368,35 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
               </span>
               <span className="text-slate-500">·</span>
               <span className="text-slate-400">{procSize.width}×{procSize.height}</span>
+              {uploadedShotCount > 0 && (
+                <>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-amber-400 font-semibold">
+                    {uploadedShotCount} {uploadedShotCount === 1 ? 'shot' : 'shots'}
+                  </span>
+                </>
+              )}
             </>
           ) : isWebcamActive ? (
             <>
               <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
               <span className="text-emerald-300 font-semibold">LIVE CAMERA STREAM</span>
-            </>
-          ) : activeShot ? (
-            <>
-              <span>Shot: {activeShot.name}</span>
-              <span>·</span>
-              <span className="text-amber-400">{activeShot.tag}</span>
+              {uploadedShotCount > 0 && (
+                <>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-amber-400 font-semibold">
+                    {uploadedShotCount} {uploadedShotCount === 1 ? 'shot' : 'shots'}
+                  </span>
+                </>
+              )}
             </>
           ) : (
-            <span>Ready</span>
+            <span>No Video Loaded</span>
           )}
         </div>
 
         {/* Video Scrubber & Playback Controls Bar (when local video or live camera is active) */}
-        {!youtubeVideoId && (
+        {(videoSrc || isWebcamActive) && (
           <div className="absolute bottom-0 inset-x-0 z-20 bg-gradient-to-t from-slate-950/95 via-slate-950/70 to-transparent p-3 sm:p-4 pt-8">
             {!isWebcamActive && (
               <div className="relative flex items-center mb-2.5 group">
@@ -1341,7 +1485,28 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                 )}
 
                 <button
-                  onClick={() => setIsCalibratingHoop(!isCalibratingHoop)}
+                  onClick={() => {
+                    const next = !isCalibratingBall;
+                    setIsCalibratingBall(next);
+                    if (next) setIsCalibratingHoop(false);
+                  }}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors flex items-center gap-1.5 ${
+                    isCalibratingBall
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                  }`}
+                  title="Click on the basketball to sample and calibrate HSV parameters"
+                >
+                  <Pipette className="w-3.5 h-3.5" />
+                  <span>Calibrate Ball</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    const next = !isCalibratingHoop;
+                    setIsCalibratingHoop(next);
+                    if (next) setIsCalibratingBall(false);
+                  }}
                   className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors flex items-center gap-1.5 ${
                     isCalibratingHoop
                       ? 'bg-amber-500 text-slate-950 border-amber-400'
@@ -1357,108 +1522,6 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
           </div>
         )}
       </div>
-
-      {/* YouTube Video Link Input Modal Dialog */}
-      {isYoutubeModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-xl max-w-lg w-full p-6 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
-              <div className="flex items-center gap-2">
-                <div className="p-1.5 rounded-md bg-rose-500/10 text-rose-400 border border-rose-500/20">
-                  <svg className="w-4 h-4 fill-current text-rose-500" viewBox="0 0 24 24">
-                    <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
-                  </svg>
-                </div>
-                <h3 className="text-base font-bold text-white font-display">
-                  Load Basketball Shot from YouTube
-                </h3>
-              </div>
-              <button
-                onClick={() => setIsYoutubeModalOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-200 rounded-lg hover:bg-slate-800"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-              Paste any YouTube video link or Shorts clip of a basketball jump shot, free throw, or shooting drill. HoopVision will load the video and display trajectory calibration overlays.
-            </p>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (youtubeInputVal.trim()) handleLoadYoutubeUrl(youtubeInputVal.trim());
-              }}
-              className="space-y-3 mb-5"
-            >
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  YouTube Video or Shorts URL:
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
-                    value={youtubeInputVal}
-                    onChange={(e) => setYoutubeInputVal(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-9 pr-3 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-rose-500 focus:border-rose-500"
-                  />
-                  <svg className="w-4 h-4 fill-current text-rose-500 absolute left-3 top-3" viewBox="0 0 24 24">
-                    <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
-                  </svg>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={!youtubeInputVal.trim()}
-                className="w-full py-2.5 px-4 bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 text-white font-bold text-xs rounded-lg shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-              >
-                <ExternalLink className="w-4 h-4" />
-                <span>Load and Track YouTube Video</span>
-              </button>
-            </form>
-
-            <div className="border-t border-slate-800 pt-3">
-              <span className="text-xs font-semibold text-slate-300 block mb-2">
-                Or pick an NBA Shooting Benchmark YouTube clip:
-              </span>
-              <div className="space-y-2">
-                {YOUTUBE_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => {
-                      setYoutubeInputVal(p.url);
-                      handleLoadYoutubeUrl(p.url);
-                    }}
-                    className="w-full text-left p-2.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-rose-500/50 hover:bg-slate-800/60 transition-colors flex items-center justify-between group"
-                  >
-                    <div>
-                      <span className="text-xs font-semibold text-white block group-hover:text-rose-400">
-                        {p.name}
-                      </span>
-                      <span className="text-[11px] text-slate-400">{p.notes}</span>
-                    </div>
-                    <span className="text-[11px] font-mono text-amber-400 font-bold ml-2 shrink-0">
-                      ~{p.estimatedAngle}° Arc
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2 mt-4 pt-3 border-t border-slate-800">
-              <button
-                onClick={() => setIsYoutubeModalOpen(false)}
-                className="px-4 py-2 text-xs font-medium text-slate-400 hover:text-white rounded-lg transition-colors"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Upload Modal (Dedicated Dialog) */}
       {isUploadModalOpen && (

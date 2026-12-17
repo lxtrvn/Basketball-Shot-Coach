@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+    <linearGradient id="ballGrad" x1="25%" y1="20%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#fbbf24" />
+      <stop offset="50%" stop-color="#f97316" />
+      <stop offset="100%" stop-color="#c2410c" />
+    </linearGradient>
+    <linearGradient id="arcGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.25" />
+      <stop offset="55%" stop-color="#fbbf24" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="1" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed background -->
+  <rect width="512" height="512" rx="104" fill="url(#bgGrad)" />
+
+  <!-- Subtle court crosshair ring -->
+  <circle cx="256" cy="256" r="190" fill="none" stroke="#1e293b" stroke-width="6" />
+
+  <!-- Parabolic shot trajectory arc -->
+  <path
+    d="M 104 366 Q 230 90 392 216"
+    fill="none"
+    stroke="url(#arcGrad)"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-dasharray="18 14"
+  />
+
+  <!-- Target rim indicator -->
+  <line x1="338" y1="226" x2="432" y2="226" stroke="#ef4444" stroke-width="14" stroke-linecap="round" />
+  <circle cx="338" cy="226" r="7" fill="#fbbf24" />
+  <circle cx="432" cy="226" r="7" fill="#fbbf24" />
+
+  <!-- Basketball -->
+  <circle cx="152" cy="316" r="82" fill="url(#ballGrad)" stroke="#020617" stroke-width="6" />
+  <!-- Basketball seams -->
+  <path d="M 74 316 Q 152 292 230 316" fill="none" stroke="#431407" stroke-width="6" stroke-linecap="round" />
+  <path d="M 152 234 Q 176 316 152 398" fill="none" stroke="#431407" stroke-width="6" stroke-linecap="round" />
+  <path d="M 100 254 Q 144 316 100 378" fill="none" stroke="#431407" stroke-width="5" stroke-linecap="round" />
+  <path d="M 204 254 Q 160 316 204 378" fill="none" stroke="#431407" stroke-width="5" stroke-linecap="round" />
+
+  <!-- Apex peak dot -->
+  <circle cx="242" cy="176" r="14" fill="#fbbf24" stroke="#020617" stroke-width="5" />
+</svg>

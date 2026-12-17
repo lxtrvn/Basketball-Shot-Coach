@@ -1,12 +1,30 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Header } from './components/Header';
 import { VideoStudio } from './components/VideoStudio';
 import { TelemetryHud } from './components/TelemetryHud';
 import { CvControls } from './components/CvControls';
 import { TrajectoryVisualizer } from './components/TrajectoryVisualizer';
 import { ArchitectureGuide } from './components/ArchitectureGuide';
-import { HSVSettings, HoopZone, ShotTrajectory } from './types/tracker';
-import { Upload } from 'lucide-react';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { HSVSettings, HoopZone, ShotTrajectory, ShotHistoryEntry } from './types/tracker';
+import { Upload, Camera, VideoOff } from 'lucide-react';
+
+const SHOT_HISTORY_STORAGE_KEY = 'hoopvision_shot_history_v1';
+
+function loadInitialShotHistory(): ShotHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(SHOT_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is ShotHistoryEntry =>
+        item && (item.sourceType === 'upload' || item.sourceType === 'live_cam')
+    );
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'tracker' | 'telemetry' | 'architecture'>('tracker');
@@ -40,18 +58,53 @@ export default function App() {
     apexPoint: null,
     rimEntry: null,
     parabolaCoeffs: null,
-    releaseAngleDeg: 52,
-    apexHeightPx: 145,
-    entryAngleDeg: 46,
-    shotVelocityMph: 17.8,
-    durationSec: 1.45,
-    outcome: 'make',
+    releaseAngleDeg: 0,
+    apexHeightPx: 0,
+    entryAngleDeg: 0,
+    shotVelocityMph: 0,
+    durationSec: 0,
+    outcome: 'ready',
   });
 
   const [isCalibratingHoop, setIsCalibratingHoop] = useState(false);
+  const [isCalibratingBall, setIsCalibratingBall] = useState(false);
+  const [calibratedBallColor, setCalibratedBallColor] = useState<string | null>(null);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
-  const [isYoutubeModalOpen, setIsYoutubeModalOpen] = useState(false);
-  const [youtubeUrl, setYoutubeUrl] = useState<string | null>(null);
+  const [webcamToggleSignal, setWebcamToggleSignal] = useState(0);
+  const [isWebcamActive, setIsWebcamActive] = useState(false);
+  const [shotHistory, setShotHistory] = useState<ShotHistoryEntry[]>(loadInitialShotHistory);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHOT_HISTORY_STORAGE_KEY, JSON.stringify(shotHistory));
+    } catch {
+      // Ignore storage quota / private browsing errors
+    }
+  }, [shotHistory]);
+
+  const handleRecordShot = useCallback(
+    (entry: Omit<ShotHistoryEntry, 'id' | 'shotNumber' | 'timestamp'>) => {
+      setShotHistory((prev) => {
+        const nextNumber = prev.reduce((max, item) => Math.max(max, item.shotNumber), 0) + 1;
+        const newEntry: ShotHistoryEntry = {
+          ...entry,
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          shotNumber: nextNumber,
+          timestamp: new Date().toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+        };
+        return [...prev, newEntry];
+      });
+    },
+    []
+  );
+
+  const handleClearHistory = useCallback(() => {
+    setShotHistory([]);
+  }, []);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -60,7 +113,6 @@ export default function App() {
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         onOpenUpload={() => setIsUploadModalOpen(true)}
-        onOpenYoutubeModal={() => setIsYoutubeModalOpen(true)}
       />
 
       {/* Main Container */}
@@ -74,22 +126,29 @@ export default function App() {
               <div className="lg:col-span-8 space-y-6">
                 <VideoStudio
                   settings={settings}
+                  setSettings={setSettings}
                   hoopZone={hoopZone}
                   setHoopZone={setHoopZone}
                   telemetry={telemetry}
                   setTelemetry={setTelemetry}
                   isCalibratingHoop={isCalibratingHoop}
                   setIsCalibratingHoop={setIsCalibratingHoop}
+                  isCalibratingBall={isCalibratingBall}
+                  setIsCalibratingBall={setIsCalibratingBall}
+                  onBallCalibrated={setCalibratedBallColor}
                   isUploadModalOpen={isUploadModalOpen}
                   setIsUploadModalOpen={setIsUploadModalOpen}
-                  isYoutubeModalOpen={isYoutubeModalOpen}
-                  setIsYoutubeModalOpen={setIsYoutubeModalOpen}
-                  youtubeUrl={youtubeUrl}
-                  setYoutubeUrl={setYoutubeUrl}
+                  webcamToggleSignal={webcamToggleSignal}
+                  onWebcamActiveChange={setIsWebcamActive}
+                  onRecordShot={handleRecordShot}
                 />
 
                 {/* Telemetry HUD */}
-                <TelemetryHud telemetry={telemetry} />
+                <TelemetryHud
+                  telemetry={telemetry}
+                  shotHistory={shotHistory}
+                  onClearHistory={handleClearHistory}
+                />
               </div>
 
               {/* Right Sidebar Controls (4 cols) */}
@@ -102,19 +161,23 @@ export default function App() {
                   setHoopZone={setHoopZone}
                   isCalibratingHoop={isCalibratingHoop}
                   setIsCalibratingHoop={setIsCalibratingHoop}
+                  isCalibratingBall={isCalibratingBall}
+                  setIsCalibratingBall={setIsCalibratingBall}
+                  calibratedBallColor={calibratedBallColor}
+                  onResetBallColor={() => setCalibratedBallColor(null)}
                 />
 
-                {/* Video Inputs Panel (Upload & YouTube) */}
+                {/* Video Inputs Panel (Upload & Live Cam) */}
                 <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-5 shadow-lg space-y-3">
                   <div className="flex items-center justify-between">
                     <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider flex items-center gap-2">
                       <Upload className="w-4 h-4 text-amber-400" />
                       <span>Video Input Sources</span>
                     </h4>
-                    <span className="text-[10px] text-slate-500 font-mono">Upload / YouTube</span>
+                    <span className="text-[10px] text-slate-500 font-mono">Upload / Live Cam</span>
                   </div>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Provide a local video clip, enable live camera streaming, or enter any YouTube link to track shooting mechanics locally.
+                    Upload a local basketball clip or enable live camera streaming to track shooting mechanics locally.
                   </p>
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -125,13 +188,24 @@ export default function App() {
                       <span>Upload Video</span>
                     </button>
                     <button
-                      onClick={() => setIsYoutubeModalOpen(true)}
-                      className="py-2.5 px-3 bg-rose-950/50 hover:bg-rose-900/60 text-rose-300 hover:text-white font-semibold text-xs rounded-lg border border-rose-800/60 transition-colors flex items-center justify-center gap-1.5"
+                      onClick={() => setWebcamToggleSignal((n) => n + 1)}
+                      className={`py-2.5 px-3 font-semibold text-xs rounded-lg border transition-colors flex items-center justify-center gap-1.5 ${
+                        isWebcamActive
+                          ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-500'
+                          : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                      }`}
                     >
-                      <svg className="w-3.5 h-3.5 fill-current text-rose-500" viewBox="0 0 24 24">
-                        <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
-                      </svg>
-                      <span>YouTube Link</span>
+                      {isWebcamActive ? (
+                        <>
+                          <VideoOff className="w-3.5 h-3.5" />
+                          <span>Stop Live Cam</span>
+                        </>
+                      ) : (
+                        <>
+                          <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Live Cam</span>
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
@@ -144,7 +218,11 @@ export default function App() {
         {activeTab === 'telemetry' && (
           <div className="space-y-6">
             <TrajectoryVisualizer telemetry={telemetry} hoopZone={hoopZone} />
-            <TelemetryHud telemetry={telemetry} />
+            <TelemetryHud
+              telemetry={telemetry}
+              shotHistory={shotHistory}
+              onClearHistory={handleClearHistory}
+            />
           </div>
         )}
 
@@ -170,6 +248,8 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      <OfflineIndicator />
     </div>
   );
 }

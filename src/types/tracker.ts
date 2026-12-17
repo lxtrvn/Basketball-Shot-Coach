@@ -56,4 +56,17 @@ export interface ShotTrajectory {
   outcome: 'make' | 'miss' | 'in_flight' | 'ready';
 }
 
+export interface ShotHistoryEntry {
+  id: string;
+  shotNumber: number;
+  sourceType: 'upload' | 'live_cam';
+  sourceLabel: string;
+  outcome: 'make' | 'miss' | 'in_flight' | 'ready';
+  releaseAngleDeg: number;
+  shotVelocityMph: number;
+  entryAngleDeg: number;
+  durationSec: number;
+  timestamp: string;
+}
+
 export type ViewMode = 'annotated' | 'binary_mask' | 'trajectory_arc' | 'split';
